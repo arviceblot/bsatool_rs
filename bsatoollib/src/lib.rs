@@ -1,16 +1,16 @@
 //! A simple library for using Bethesda BSA files.
 //!
+//! Only the uncompressed TES III: Morrowind variant of the BSA format is
+//! supported.
+//!
 //! # Usage
 //!
 //! Reading a BSA file:
 //!
 //! ```no_run
 //! use bsatoollib as bsa;
-//! use std::fs::File;
-//! use std::io::BufReader;
 //!
-//! let file = File::open("SomeFile.BSA").unwrap();
-//! let archive = bsa::BsaReader::read_header(BufReader::new(file)).unwrap();
+//! let archive = bsa::BsaReader::open("SomeFile.BSA").unwrap();
 //!
 //! // print all file names in the BSA
 //! for file in archive.files() {
@@ -30,12 +30,10 @@
 //! writer.add_file("file1.txt").unwrap();
 //! writer.finish().unwrap();
 //! ```
-#![warn(
-    missing_docs,
-    rust_2018_idioms,
-    missing_debug_implementations,
-    rustdoc::broken_intra_doc_links
-)]
+#![forbid(unsafe_code)]
+
+mod format;
+
 pub mod error;
 pub mod file_data;
 pub mod reader;
@@ -45,5 +43,3 @@ pub use error::{BsaError, BsaResult};
 pub use file_data::BsaFileData;
 pub use reader::BsaReader;
 pub use writer::BsaWriter;
-
-pub(crate) const MAGIC_HEADER: &[u8] = &[0x0, 0x1, 0x0, 0x0];

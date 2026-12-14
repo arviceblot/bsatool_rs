@@ -1,169 +1,229 @@
+//! Command line tool for working with Morrowind BSA archives.
+
 use std::fs;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail};
+use clap::{ArgAction, Parser, Subcommand, ValueHint};
 use indicatif::ProgressBar;
 use tabled::builder::Builder;
 use tabled::settings::Style;
 
 use bsatoollib as bsa;
 
+type FileReader = bsa::BsaReader<BufReader<File>>;
+
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Cli {
-    /// BSA file to use
-    file: String,
+    /// BSA archive to read, or the archive to create with `create`
+    #[arg(value_hint = ValueHint::FilePath)]
+    file: PathBuf,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// List the files presents in the given BSA file
+    /// List the files present in the given BSA file
     List {
-        /// Include extra information in archive listing
-        #[arg(short, long, default_value_t = false)]
+        /// Include size and offset in the listing
+        #[arg(short, long)]
         long: bool,
     },
-    /// Extract a file from the given BSA file
+    /// Extract files from the given BSA file
     Extract {
-        /// Create directory hierarchy on file extraction
-        #[arg(short, long, default_value_t = true)]
+        /// Recreate the archive directory hierarchy (use --full-path=false to flatten)
+        #[arg(
+            short,
+            long,
+            action = ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            default_value_t = true
+        )]
         full_path: bool,
         /// Output directory path
-        #[arg(short, long, default_value_t = String::from("."), value_hint = clap::ValueHint::DirPath)]
-        output: String,
-        /// Files to extract from BSA
-        #[arg(short, long)]
+        #[arg(short, long, value_hint = ValueHint::DirPath, default_value = ".")]
+        output: PathBuf,
+        /// Files to extract from the BSA (case-insensitive, / or \ accepted)
+        #[arg(short, long, required = true)]
         extract_files: Vec<String>,
     },
     /// Extract all files from the given BSA file
     ExtractAll {
         /// Output directory path
-        #[arg(short, long, default_value_t = String::from("."), value_hint = clap::ValueHint::DirPath)]
-        output: String,
+        #[arg(short, long, value_hint = ValueHint::DirPath, default_value = ".")]
+        output: PathBuf,
     },
-    /// Create a new BSA file with given files for archiving
+    /// Create a new BSA file from the given files
     Create {
-        /// Files to add to BSA
-        #[arg(last = true)]
-        files: Vec<String>,
+        /// Strip this prefix from the stored file names
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        base_dir: Option<PathBuf>,
+        /// Files to add to the BSA
+        #[arg(last = true, required = true)]
+        files: Vec<PathBuf>,
     },
 }
 
-fn open_bsa(filename: &str) -> Result<bsa::BsaReader<BufReader<File>>> {
-    let file = File::open(filename)?;
-    Ok(bsa::BsaReader::read_header(BufReader::new(file))?)
+fn open_bsa(path: &Path) -> Result<FileReader> {
+    bsa::BsaReader::open(path).with_context(|| format!("failed to open {}", path.display()))
 }
 
-fn list(bsa: &bsa::BsaReader<BufReader<File>>, long_format: bool) {
-    let files = bsa.files();
-
+fn list(archive: &FileReader, long_format: bool) {
     if !long_format {
-        for file in files {
-            println!("{}", file.name)
+        for file in archive.files() {
+            println!("{}", file.name);
         }
         return;
     }
 
-    // longformat
     let mut builder = Builder::default();
-    builder.set_header(["name", "size", "offset"]);
-    for file in files {
+    builder.push_record(["name", "size", "offset"]);
+    for file in archive.files() {
         builder.push_record([
-            file.name.to_string(),
+            file.name.clone(),
             file.file_size.to_string(),
-            format!("0x{:x}", file.offset),
+            format!("0x{:08x}", file.offset),
         ]);
     }
     let mut table = builder.build();
     table.with(Style::modern());
-    println!("{}", table);
+    println!("{table}");
+}
+
+fn create_output(target: &Path) -> Result<BufWriter<File>> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+    let file =
+        File::create(target).with_context(|| format!("failed to create {}", target.display()))?;
+    Ok(BufWriter::new(file))
 }
 
 fn extract(
-    bsa: &mut bsa::BsaReader<BufReader<File>>,
+    archive: &mut FileReader,
     full_path: bool,
-    out_dir: &str,
+    out_dir: &Path,
     extract_files: &[String],
 ) -> Result<()> {
-    for extract_file in extract_files.iter() {
+    let mut missing = 0;
+    for extract_file in extract_files {
         let archive_path = extract_file.replace('/', "\\");
         let extract_path = extract_file.replace('\\', "/");
+        let relative = Path::new(&extract_path);
 
-        if !bsa.exists(&archive_path) {
-            println!("ERROR: file '{}' not found in BSA!", extract_file);
+        let mut target = out_dir.to_path_buf();
+        if full_path {
+            target.push(relative);
+        } else if let Some(file_name) = relative.file_name() {
+            target.push(file_name);
+        } else {
+            bail!("cannot extract {extract_file:?}: path has no file name");
+        }
+
+        if !archive.exists(&archive_path) {
+            eprintln!("error: file '{extract_file}' not found in BSA");
+            missing += 1;
             continue;
         }
 
-        let rel_path = Path::new(&extract_path);
-        let mut target = PathBuf::from(out_dir);
-        if full_path {
-            target.push(rel_path);
-        } else {
-            target.push(rel_path.file_name().unwrap());
-        }
-
-        // Create the directory hierarchy
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        // Get a buffer for the file to extract
-        let data = bsa.get_file_data(&archive_path)?;
+        println!("Extracting {extract_file} to {}", target.display());
+        let mut output = BufWriter::new(File::create(&target)?);
+        std::io::copy(&mut archive.get_file_reader(&archive_path)?, &mut output)?;
+        output.flush()?;
+    }
 
-        // Write the file to disk
-        println!(
-            "Extracting {} to {}",
-            extract_file,
-            target.to_str().unwrap()
-        );
-        let f = File::create(target)?;
-        let mut f = BufWriter::new(f);
-        f.write_all(&data)?;
-        f.flush()?;
+    if missing > 0 {
+        bail!("{missing} requested file(s) not found in BSA");
     }
     Ok(())
 }
 
-fn extract_all(bsa: &mut bsa::BsaReader<BufReader<File>>, out_dir: &str) -> Result<()> {
-    let pb = ProgressBar::new(bsa.len() as u64);
+fn extract_all(archive: &mut FileReader, out_dir: &Path) -> Result<()> {
+    let progress = ProgressBar::new(archive.len() as u64);
 
-    // Index-based access is needed because reading file data borrows the
-    // reader mutably.
-    for i in 0..bsa.len() {
-        let name = bsa[i].name.clone();
-        let data = bsa.get_file_data_by_index(i)?;
-        pb.inc(1);
+    for i in 0..archive.len() {
+        let name = archive.files()[i].name.clone();
+        let target = safe_archive_path(out_dir, &name)?;
 
-        let extract_path = name.replace('\\', "/");
-        let target = Path::new(out_dir).join(extract_path);
-
-        // Create the directory hierarchy
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        // Write the file to disk
-        let f = File::create(target)?;
-        let mut f = BufWriter::new(f);
-        f.write_all(&data)?;
-        f.flush()?;
+        let mut output = BufWriter::new(File::create(&target)?);
+        std::io::copy(&mut archive.get_file_reader_by_index(i)?, &mut output)?;
+        output.flush()?;
+        progress.inc(1);
     }
-    pb.finish_with_message("done");
+
+    progress.finish_with_message("done");
     Ok(())
 }
 
-fn create(filename: &str, files: &[String]) -> Result<()> {
-    let output = BufWriter::new(File::create(filename)?);
-    let mut writer = bsa::BsaWriter::new(output);
+/// Join an archive entry name onto an output directory, refusing absolute
+/// paths and `..` components so a malicious archive cannot write outside the
+/// output directory.
+fn safe_archive_path(out_dir: &Path, archive_name: &str) -> Result<PathBuf> {
+    let mut target = out_dir.to_path_buf();
+    for component in archive_name.split(['\\', '/']) {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." || Path::new(component).is_absolute() || component.contains(':') {
+            bail!("refusing to extract unsafe path {archive_name:?}");
+        }
+        target.push(component);
+    }
+    Ok(target)
+}
+
+fn create(archive_path: &Path, base_dir: Option<&Path>, files: &[PathBuf]) -> Result<()> {
+    let mut writer = bsa::BsaWriter::new(create_output(archive_path)?);
+    let progress = ProgressBar::new(files.len() as u64);
+    let base_dir = match base_dir {
+        Some(base) => Some(
+            base.canonicalize()
+                .with_context(|| format!("failed to resolve base directory {}", base.display()))?,
+        ),
+        None => None,
+    };
+
     for file in files {
-        writer.add_file(file)?;
+        let stored_name = match &base_dir {
+            Some(base) => {
+                let resolved = file
+                    .canonicalize()
+                    .with_context(|| format!("failed to resolve {}", file.display()))?;
+                resolved
+                    .strip_prefix(base)
+                    .with_context(|| {
+                        format!(
+                            "{} is not inside base directory {}",
+                            file.display(),
+                            base.display()
+                        )
+                    })?
+                    .to_path_buf()
+            }
+            None => file.clone(),
+        };
+        writer.add_file_as(stored_name.to_string_lossy(), file)?;
+        progress.inc(1);
     }
+
     writer.finish()?;
+    progress.finish_with_message("done");
     Ok(())
 }
 
@@ -185,8 +245,8 @@ fn main() -> Result<()> {
         Commands::ExtractAll { output } => {
             extract_all(&mut open_bsa(&filename)?, output)?;
         }
-        Commands::Create { files } => {
-            create(&filename, files)?;
+        Commands::Create { base_dir, files } => {
+            create(&filename, base_dir.as_deref(), files)?;
         }
     }
 

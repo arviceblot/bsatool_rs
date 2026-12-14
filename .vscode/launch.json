@@ -57,7 +57,8 @@
             },
             "args": [
                 "test_data/Morrowind.bsa",
-                "extractall",
+                "extract-all",
+                "-o",
                 "test_output/"
             ],
             "cwd": "${workspaceFolder}"
@@ -80,7 +81,9 @@
             "args": [
                 "test_data/Morrowind.bsa",
                 "extract",
+                "-e",
                 "textures\\vfx_poison03.dds",
+                "-o",
                 "test_single/"
             ],
             "cwd": "${workspaceFolder}"
@@ -104,7 +107,9 @@
                 "test_data/Morrowind.bsa",
                 "extract",
                 "-f",
+                "-e",
                 "textures\\vfx_poison03.dds",
+                "-o",
                 "test_single/"
             ],
             "cwd": "${workspaceFolder}"
