@@ -70,7 +70,7 @@ bsatool_rs Morrowind.bsa list --long
 # Extract selected files (case-insensitive; / and \ are both accepted)
 bsatool_rs Tribunal.bsa extract -e "meshes/i/act_sotha_powertubes.nif" -o out/
 
-# Extract everything
+# Extract everything (one worker per CPU by default; -j 1 is sequential)
 bsatool_rs Bloodmoon.bsa extract-all -o out/
 
 # Create an archive, storing paths relative to a base directory

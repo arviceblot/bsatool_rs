@@ -1,9 +1,11 @@
 //! Command line tool for working with Morrowind BSA archives.
 
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand, ValueHint};
@@ -57,6 +59,9 @@ enum Commands {
         /// Output directory path
         #[arg(short, long, value_hint = ValueHint::DirPath, default_value = ".")]
         output: PathBuf,
+        /// Number of extraction workers (0 = one per available CPU)
+        #[arg(short = 'j', long, default_value_t = 0)]
+        jobs: usize,
     },
     /// Create a new BSA file from the given files
     Create {
@@ -150,24 +155,144 @@ fn extract(
     Ok(())
 }
 
-fn extract_all(archive: &mut FileReader, out_dir: &Path) -> Result<()> {
-    let progress = ProgressBar::new(archive.len() as u64);
+fn extract_all(archive_path: &Path, out_dir: &Path, jobs: usize) -> Result<()> {
+    let mut archive = open_bsa(archive_path)?;
 
-    for i in 0..archive.len() {
-        let name = archive.files()[i].name.clone();
-        let target = safe_archive_path(out_dir, &name)?;
+    // Snapshot the metadata and validate every target before writing
+    // anything, so a bad entry cannot leave a half-extracted archive.
+    let entries: Vec<(Vec<u8>, u32, usize)> = archive
+        .files()
+        .iter()
+        .map(|file| (file.name.clone(), file.offset, file.file_size))
+        .collect();
+    let targets: Vec<PathBuf> = entries
+        .iter()
+        .map(|(name, _, _)| safe_archive_path(out_dir, name))
+        .collect::<Result<_>>()?;
 
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+    // Distinct names can still collide on case-insensitive filesystems.
+    let mut seen = HashSet::with_capacity(targets.len());
+    for target in &targets {
+        if !seen.insert(target) {
+            bail!("multiple archive entries map to {}", target.display());
         }
+    }
 
-        let mut output = BufWriter::new(File::create(&target)?);
-        std::io::copy(&mut archive.get_file_reader_by_index(i)?, &mut output)?;
-        output.flush()?;
-        progress.inc(1);
+    let workers = worker_count(jobs, entries.len());
+    let progress = ProgressBar::new(entries.len() as u64);
+
+    if workers <= 1 {
+        for (i, target) in targets.iter().enumerate() {
+            write_entry(&mut archive, i, target, &progress)?;
+        }
+    } else {
+        extract_all_parallel(archive_path, &entries, &targets, workers, &progress)?;
     }
 
     progress.finish_with_message("done");
+    Ok(())
+}
+
+/// Number of extraction workers to use.
+fn worker_count(jobs: usize, entries: usize) -> usize {
+    let requested = if jobs == 0 {
+        std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+    } else {
+        jobs
+    };
+    requested.clamp(1, entries.max(1))
+}
+
+/// Extract one entry through the archive's own reader (sequential path).
+fn write_entry(
+    archive: &mut FileReader,
+    index: usize,
+    target: &Path,
+    progress: &ProgressBar,
+) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut output = BufWriter::new(File::create(target)?);
+    std::io::copy(&mut archive.get_file_reader_by_index(index)?, &mut output)?;
+    output.flush()?;
+    progress.inc(1);
+    Ok(())
+}
+
+/// Extract entries from several threads, each with its own archive handle.
+fn extract_all_parallel(
+    archive_path: &Path,
+    entries: &[(Vec<u8>, u32, usize)],
+    targets: &[PathBuf],
+    workers: usize,
+    progress: &ProgressBar,
+) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let result = (|| -> Result<()> {
+                        let mut archive = File::open(archive_path).with_context(|| {
+                            format!("failed to open {}", archive_path.display())
+                        })?;
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= entries.len() {
+                                break;
+                            }
+                            let (_, offset, size) = &entries[index];
+                            let target = &targets[index];
+
+                            if let Some(parent) = target.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            archive.seek(SeekFrom::Start(u64::from(*offset)))?;
+                            let mut output = BufWriter::new(File::create(target)?);
+                            let copied =
+                                std::io::copy(&mut (&mut archive).take(*size as u64), &mut output)?;
+                            output.flush()?;
+                            if copied != *size as u64 {
+                                bail!(
+                                    "expected {} bytes for {}, copied {}",
+                                    size,
+                                    target.display(),
+                                    copied
+                                );
+                            }
+                            progress.inc(1);
+                        }
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    result
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("extraction worker panicked")))
+            })
+            .collect()
+    });
+
+    for result in results {
+        result?;
+    }
     Ok(())
 }
 
@@ -175,6 +300,16 @@ fn extract_all(archive: &mut FileReader, out_dir: &Path) -> Result<()> {
 /// paths and `..` components so a malicious archive cannot write outside the
 /// output directory.
 fn safe_archive_path(out_dir: &Path, archive_name: &[u8]) -> Result<PathBuf> {
+    if archive_name
+        .first()
+        .is_some_and(|&byte| byte == b'\\' || byte == b'/')
+    {
+        bail!(
+            "refusing to extract unsafe path {:?}",
+            String::from_utf8_lossy(archive_name)
+        );
+    }
+
     let mut target = out_dir.to_path_buf();
     for component in archive_name.split(|&byte| byte == b'\\' || byte == b'/') {
         if component.is_empty() || component == b"." {
@@ -275,8 +410,8 @@ fn main() -> Result<()> {
         } => {
             extract(&mut open_bsa(&filename)?, *full_path, output, extract_files)?;
         }
-        Commands::ExtractAll { output } => {
-            extract_all(&mut open_bsa(&filename)?, output)?;
+        Commands::ExtractAll { output, jobs } => {
+            extract_all(&filename, output, *jobs)?;
         }
         Commands::Create { base_dir, files } => {
             create(&filename, base_dir.as_deref(), files)?;
@@ -284,4 +419,45 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_archive_path_accepts_nested_names() {
+        assert_eq!(
+            safe_archive_path(Path::new("/tmp/out"), b"textures\\menu\\a.dds").unwrap(),
+            PathBuf::from("/tmp/out/textures/menu/a.dds")
+        );
+        assert_eq!(
+            safe_archive_path(Path::new("/tmp/out"), b"./a//b/").unwrap(),
+            PathBuf::from("/tmp/out/a/b")
+        );
+    }
+
+    #[test]
+    fn safe_archive_path_rejects_unsafe_names() {
+        for name in [
+            b"..\\evil.txt".as_slice(),
+            b"a/../../evil.txt",
+            b"/etc/passwd",
+            b"\\absolute.txt",
+            b"C:\\evil.txt",
+            b"a\\\0b.txt",
+        ] {
+            assert!(
+                safe_archive_path(Path::new("/tmp/out"), name).is_err(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_count_is_bounded() {
+        assert_eq!(worker_count(1, 100), 1);
+        assert_eq!(worker_count(8, 3), 3);
+        assert_eq!(worker_count(8, 0), 1);
+    }
 }
