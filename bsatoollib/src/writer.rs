@@ -40,6 +40,10 @@ struct Entry {
 /// as required by the format, and file names are ASCII-lowercased with `/`
 /// replaced by `\`. Names are byte strings, so non-UTF-8 names round-trip
 /// unchanged.
+///
+/// Each queued file is written exactly once. Identical payloads stored under
+/// different names are not deduplicated: retail Morrowind archives likewise
+/// store every entry separately, with the data section tiling the entries.
 #[derive(Debug)]
 pub struct BsaWriter<W: Write> {
     writer: W,
