@@ -1,5 +1,6 @@
 use std::fs;
 use std::fs::File;
+use std::io::BufReader;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -49,15 +50,17 @@ enum Commands {
     /// Create a new BSA file with given files for archiving
     Create {
         /// Files to add to BSA
-        #[arg(short, long)]
+        #[arg(last = true)]
         files: Vec<String>,
     },
 }
 
-fn list(bsa: bsa::BSAFile, long_format: bool) {
-    let files = bsa.get_list();
+fn list(file: File, long_format: bool) {
+    let reader = BufReader::new(file);
+    let bsa = bsa::reader::BsaReader::read_header(reader).unwrap();
+    let files = bsa.files();
 
-    if long_format {
+    if !long_format {
         for file in files {
             println!("{}", file.name)
         }
@@ -129,12 +132,17 @@ fn extract(
     Ok(())
 }
 
-fn extract_all(bsa: bsa::BSAFile, out_dir: &String) -> Result<()> {
+fn extract_all(file: File, out_dir: &String) -> Result<()> {
+    let reader = BufReader::new(file);
+    let mut bsa = bsa::reader::BsaReader::read_header(reader).unwrap();
     // Get the list of files present in the archive
-    let list = bsa.get_list();
-    let pb = ProgressBar::new(list.len() as u64);
+    // let list = bsa.files();
+    let pb = ProgressBar::new(bsa.len() as u64);
 
-    for file in list {
+    // need to use index-based access because get_file_with_data() is mut (due to reader)
+    for i in 0..bsa.len() {
+        // Get a buffer for the file to extract
+        let (file, data) = bsa.get_file_with_data(i).unwrap();
         pb.inc(1);
         let extract_path = file.name.replace('\\', "/");
 
@@ -151,9 +159,6 @@ fn extract_all(bsa: bsa::BSAFile, out_dir: &String) -> Result<()> {
             );
         }
 
-        // Get a buffer for the file to extract
-        let data = bsa.get_file(&file.name)?;
-
         // Write the file to disk
         let f = File::create(target).expect("Unable to create file");
         let mut f = BufWriter::new(f);
@@ -168,12 +173,12 @@ fn main() {
     let args = Cli::parse();
 
     // Open file
-    let mut bsa: bsa::BSAFile = bsa::BSAFile::default();
     let filename = args.file;
+    let file = File::open(&filename).unwrap();
+    let mut bsa: bsa::BSAFile = bsa::BSAFile::default();
     match &args.command {
         Commands::List { long } => {
-            bsa.open(&filename).unwrap();
-            list(bsa, *long);
+            list(file, *long);
         }
         Commands::Extract {
             full_path,
@@ -184,8 +189,7 @@ fn main() {
             extract(bsa, *full_path, output, extract_files).unwrap();
         }
         Commands::ExtractAll { output } => {
-            bsa.open(&filename).unwrap();
-            extract_all(bsa, output).unwrap();
+            extract_all(file, output).unwrap();
         }
         Commands::Create { files } => {
             bsa.create(&filename, files).unwrap();

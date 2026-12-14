@@ -28,4 +28,4 @@ pub enum BsaError {
 }
 
 /// Result type using BsaErrors
-pub type Result<T, E = BsaError> = std::result::Result<T, E>;
+pub type BsaResult<T, E = BsaError> = std::result::Result<T, E>;

@@ -20,6 +20,8 @@
     rustdoc::broken_intra_doc_links
 )]
 pub mod error; // expose for result matching
+pub mod file_data;
+pub mod reader;
 
 use std::collections::HashMap;
 use std::fs;
@@ -27,9 +29,9 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::str;
 
-use error::{BsaError, Result};
+use error::{BsaError, BsaResult};
 
-const MAGIC_HEADER: &[u8] = &[0x0, 0x1, 0x0, 0x0];
+pub(crate) const MAGIC_HEADER: &[u8] = &[0x0, 0x1, 0x0, 0x0];
 
 /// Vec of FileStruct type
 pub type FileList = Vec<FileStruct>;
@@ -63,7 +65,7 @@ fn calculate_hash(name: &str) -> u64 {
     (low as u64) | (high << 32)
 }
 
-fn check_bytes_written(expected: u32, actual: usize) -> Result<()> {
+fn check_bytes_written(expected: u32, actual: usize) -> BsaResult<()> {
     if expected != actual as u32 {
         return Err(BsaError::BytesWritten { expected, actual });
     }
@@ -92,14 +94,14 @@ pub struct BSAFile<'a> {
 
 impl<'a> BSAFile<'a> {
     /// Create a new BSAFile object and open a given file
-    pub fn new(file: &'a str) -> Result<Self> {
+    pub fn new(file: &'a str) -> BsaResult<Self> {
         let mut obj = Self::default();
         obj.open(file)?;
         Ok(obj)
     }
 
     /// Open a BSA file for reading
-    pub fn open(&mut self, file: &'a str) -> Result<()> {
+    pub fn open(&mut self, file: &'a str) -> BsaResult<()> {
         // clear out any existing file data
         self.filename = file;
         self.files.clear();
@@ -117,7 +119,7 @@ impl<'a> BSAFile<'a> {
     }
 
     /// Get the file bytes for a given file name within the BSA
-    pub fn get_file(&self, file: &str) -> Result<Vec<u8>> {
+    pub fn get_file(&self, file: &str) -> BsaResult<Vec<u8>> {
         self.ensure_loaded()?;
         let i = self.get_index(file)?;
         let fs = &self.files[i as usize];
@@ -135,21 +137,21 @@ impl<'a> BSAFile<'a> {
         &self.files
     }
 
-    fn ensure_loaded(&self) -> Result<()> {
+    fn ensure_loaded(&self) -> BsaResult<()> {
         if !self.is_loaded {
             return Err(BsaError::NotOpen);
         }
         Ok(())
     }
 
-    fn ensure_not_loaded(&self) -> Result<()> {
+    fn ensure_not_loaded(&self) -> BsaResult<()> {
         if self.is_loaded {
             return Err(BsaError::AlreadyOpen);
         }
         Ok(())
     }
 
-    fn read_header(&mut self) -> Result<()> {
+    fn read_header(&mut self) -> BsaResult<()> {
         self.ensure_not_loaded()?;
         let mut file = File::open(self.filename)?;
 
@@ -242,7 +244,7 @@ impl<'a> BSAFile<'a> {
     }
 
     /// Create a new BSA file, populating it with files from given file names
-    pub fn create(&mut self, file: &'a str, filenames: &[String]) -> Result<()> {
+    pub fn create(&mut self, file: &'a str, filenames: &[String]) -> BsaResult<()> {
         self.ensure_not_loaded()?;
         self.filename = file;
 
@@ -339,7 +341,7 @@ impl<'a> BSAFile<'a> {
     }
 
     // Get the index of a given file name, or -1 if not found
-    fn get_index(&self, file: &str) -> Result<u32> {
+    fn get_index(&self, file: &str) -> BsaResult<u32> {
         match self.lookup.get(file) {
             Some(&index) => Ok(index),
             None => Err(BsaError::FileNotFound(file.to_string())),
