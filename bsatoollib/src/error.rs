@@ -8,9 +8,6 @@ pub enum BsaError {
     /// An I/O error occurred while reading or writing the archive
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// A file name in the archive is not valid UTF-8
-    #[error(transparent)]
-    Utf8(#[from] std::str::Utf8Error),
     /// The file is too small to contain a BSA header
     #[error("File too small to be a valid BSA: {0} bytes")]
     TooSmall(u64),

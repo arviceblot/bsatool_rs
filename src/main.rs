@@ -76,7 +76,7 @@ fn open_bsa(path: &Path) -> Result<FileReader> {
 fn list(archive: &FileReader, long_format: bool) {
     if !long_format {
         for file in archive.files() {
-            println!("{}", file.name);
+            println!("{}", file.name_lossy());
         }
         return;
     }
@@ -85,7 +85,7 @@ fn list(archive: &FileReader, long_format: bool) {
     builder.push_record(["name", "size", "offset"]);
     for file in archive.files() {
         builder.push_record([
-            file.name.clone(),
+            file.name_lossy().into_owned(),
             file.file_size.to_string(),
             format!("0x{:08x}", file.offset),
         ]);
@@ -174,18 +174,51 @@ fn extract_all(archive: &mut FileReader, out_dir: &Path) -> Result<()> {
 /// Join an archive entry name onto an output directory, refusing absolute
 /// paths and `..` components so a malicious archive cannot write outside the
 /// output directory.
-fn safe_archive_path(out_dir: &Path, archive_name: &str) -> Result<PathBuf> {
+fn safe_archive_path(out_dir: &Path, archive_name: &[u8]) -> Result<PathBuf> {
     let mut target = out_dir.to_path_buf();
-    for component in archive_name.split(['\\', '/']) {
-        if component.is_empty() || component == "." {
+    for component in archive_name.split(|&byte| byte == b'\\' || byte == b'/') {
+        if component.is_empty() || component == b"." {
             continue;
         }
-        if component == ".." || Path::new(component).is_absolute() || component.contains(':') {
-            bail!("refusing to extract unsafe path {archive_name:?}");
+        if component == b".."
+            || component.contains(&b':')
+            || component.contains(&0)
+            || Path::new(String::from_utf8_lossy(component).as_ref()).is_absolute()
+        {
+            bail!(
+                "refusing to extract unsafe path {:?}",
+                String::from_utf8_lossy(archive_name)
+            );
         }
-        target.push(component);
+        push_os_component(&mut target, component);
     }
     Ok(target)
+}
+
+/// Push raw name bytes as a single path component.
+fn push_os_component(path: &mut PathBuf, component: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.push(std::ffi::OsStr::from_bytes(component));
+    }
+    #[cfg(not(unix))]
+    {
+        path.push(String::from_utf8_lossy(component).as_ref());
+    }
+}
+
+/// Raw archive-name bytes for a local path.
+fn path_name_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 fn create(archive_path: &Path, base_dir: Option<&Path>, files: &[PathBuf]) -> Result<()> {
@@ -218,7 +251,7 @@ fn create(archive_path: &Path, base_dir: Option<&Path>, files: &[PathBuf]) -> Re
             }
             None => file.clone(),
         };
-        writer.add_file_as(stored_name.to_string_lossy(), file)?;
+        writer.add_file_as(path_name_bytes(&stored_name), file)?;
         progress.inc(1);
     }
 

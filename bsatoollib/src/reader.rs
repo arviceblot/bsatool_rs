@@ -18,14 +18,14 @@ use std::{
 /// Owns a reader over a BSA file and provides access to the files it
 /// contains. The header is read and validated by [`BsaReader::read_header`].
 ///
-/// File names are exposed as stored in the archive: ASCII-lowercased with
-/// `\` as the path separator. Methods that look files up by name accept any
-/// case and either `\` or `/` as the separator.
+/// File names are exposed as raw bytes in archive order: usually ASCII,
+/// lowercased with `\` as the path separator. Methods that look files up by
+/// name accept any case and either `\` or `/` as the separator.
 #[derive(Debug)]
 pub struct BsaReader<R> {
     reader: R,
     /// File index lookup table by normalized BSA file name
-    lookup: HashMap<String, usize>,
+    lookup: HashMap<Vec<u8>, usize>,
     /// File data stored in archive order
     files: Vec<BsaFileData>,
 }
@@ -61,9 +61,14 @@ impl<R> BsaReader<R> {
 
     /// Check whether a given file name exists within the BSA
     ///
-    /// The lookup is case-insensitive and accepts either `\` or `/` as the
-    /// path separator.
+    /// The lookup is case-insensitive for ASCII and accepts either `\` or
+    /// `/` as the path separator.
     pub fn exists(&self, file: &str) -> bool {
+        self.exists_bytes(file.as_bytes())
+    }
+
+    /// Check whether a given raw file name exists within the BSA
+    pub fn exists_bytes(&self, file: &[u8]) -> bool {
         self.lookup.contains_key(&normalize_name(file))
     }
 
@@ -75,9 +80,14 @@ impl<R> BsaReader<R> {
 
     /// Get file metadata by name
     ///
-    /// The lookup is case-insensitive and accepts either `\` or `/` as the
-    /// path separator.
+    /// The lookup is case-insensitive for ASCII and accepts either `\` or
+    /// `/` as the path separator.
     pub fn get_by_name(&self, file: &str) -> Option<&BsaFileData> {
+        self.get_by_name_bytes(file.as_bytes())
+    }
+
+    /// Get file metadata by raw name
+    pub fn get_by_name_bytes(&self, file: &[u8]) -> Option<&BsaFileData> {
         self.lookup
             .get(&normalize_name(file))
             .and_then(|&index| self.files.get(index))
@@ -85,13 +95,18 @@ impl<R> BsaReader<R> {
 
     /// Get the index of a given file name
     ///
-    /// The lookup is case-insensitive and accepts either `\` or `/` as the
-    /// path separator.
+    /// The lookup is case-insensitive for ASCII and accepts either `\` or
+    /// `/` as the path separator.
     pub fn get_index(&self, file: &str) -> BsaResult<usize> {
+        self.get_index_bytes(file.as_bytes())
+    }
+
+    /// Get the index of a given raw file name
+    pub fn get_index_bytes(&self, file: &[u8]) -> BsaResult<usize> {
         self.lookup
             .get(&normalize_name(file))
             .copied()
-            .ok_or_else(|| BsaError::FileNotFound(file.to_string()))
+            .ok_or_else(|| BsaError::FileNotFound(String::from_utf8_lossy(file).into_owned()))
     }
 }
 
@@ -210,7 +225,7 @@ impl<R: Read + Seek> BsaReader<R> {
                 .iter()
                 .position(|&byte| byte == 0)
                 .ok_or(BsaError::MalformedDirectory)?;
-            let name = std::str::from_utf8(&name_start[..name_len])?.to_string();
+            let name = name_start[..name_len].to_vec();
 
             let data = BsaFileData {
                 file_size: file_size_usize,
@@ -251,16 +266,26 @@ impl<R: Read + Seek> BsaReader<R> {
 
     /// Get a reader for the named file.
     ///
-    /// The lookup is case-insensitive and accepts either `\` or `/` as the
-    /// path separator.
+    /// The lookup is case-insensitive for ASCII and accepts either `\` or
+    /// `/` as the path separator.
     pub fn get_file_reader(&mut self, file: &str) -> BsaResult<impl Read + '_> {
-        let index = self.get_index(file)?;
+        self.get_file_reader_bytes(file.as_bytes())
+    }
+
+    /// Get a reader for the file with the given raw name.
+    pub fn get_file_reader_bytes(&mut self, file: &[u8]) -> BsaResult<impl Read + '_> {
+        let index = self.get_index_bytes(file)?;
         self.get_file_reader_by_index(index)
     }
 
     /// Get the file bytes for a given file name within the BSA
     pub fn get_file_data(&mut self, file: &str) -> BsaResult<Vec<u8>> {
-        let index = self.get_index(file)?;
+        self.get_file_data_bytes(file.as_bytes())
+    }
+
+    /// Get the file bytes for a given raw file name within the BSA
+    pub fn get_file_data_bytes(&mut self, file: &[u8]) -> BsaResult<Vec<u8>> {
+        let index = self.get_index_bytes(file)?;
         self.get_file_data_by_index(index)
     }
 

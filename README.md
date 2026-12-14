@@ -36,7 +36,7 @@ let archive = bsa::BsaReader::open("SomeFile.BSA").unwrap();
 
 // Print all file names in the BSA
 for file in archive.files() {
-    println!("{} ({} bytes)", file.name, file.file_size);
+    println!("{} ({} bytes)", file.name_lossy(), file.file_size);
 }
 
 // Look up a file by name; lookups are case-insensitive and accept / or \
@@ -85,6 +85,9 @@ option list.
 - Stored names are ASCII-lowercased with `\` separators, and the directory is
   sorted by the BSA hash, matching the retail Morrowind, Tribunal and
   Bloodmoon archives.
+- Names are raw bytes (`BsaFileData::name`), since the format has no declared
+  encoding. `name_str()` and `name_lossy()` are provided for display, and
+  non-UTF-8 names (for example CP1252) round-trip unchanged.
 - Archives are limited to 32-bit sizes and offsets by the format itself, so
   individual files and whole archives must stay below 4 GiB.
 - `extract-all` refuses archive entries containing `..`, absolute paths or

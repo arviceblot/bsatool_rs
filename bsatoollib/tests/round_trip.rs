@@ -3,12 +3,12 @@ use std::io::{Cursor, Read};
 
 use bsatoollib::{BsaError, BsaReader, BsaWriter};
 
-fn find<'a>(reader: &'a BsaReader<Cursor<Vec<u8>>>, name: &str) -> &'a bsatoollib::BsaFileData {
+fn find<'a>(reader: &'a BsaReader<Cursor<Vec<u8>>>, name: &[u8]) -> &'a bsatoollib::BsaFileData {
     reader
         .files()
         .iter()
         .find(|file| file.name == name)
-        .unwrap_or_else(|| panic!("{name} not found"))
+        .unwrap_or_else(|| panic!("{} not found", String::from_utf8_lossy(name)))
 }
 
 #[test]
@@ -23,9 +23,9 @@ fn round_trip_multiple_files() -> Result<(), BsaError> {
 
     assert_eq!(reader.len(), 3);
     assert!(!reader.is_empty());
-    assert_eq!(find(&reader, "hello.txt").file_size, 11);
-    assert_eq!(find(&reader, "dir\\nested.bin").file_size, 5);
-    assert_eq!(find(&reader, "empty.dat").file_size, 0);
+    assert_eq!(find(&reader, b"hello.txt").file_size, 11);
+    assert_eq!(find(&reader, b"dir\\nested.bin").file_size, 5);
+    assert_eq!(find(&reader, b"empty.dat").file_size, 0);
 
     assert_eq!(reader.get_file_data("hello.txt")?, b"hello world");
     assert_eq!(
@@ -44,11 +44,32 @@ fn lookup_is_case_insensitive() -> Result<(), BsaError> {
     let bytes = writer.finish()?;
     let mut reader = BsaReader::read_header(Cursor::new(bytes))?;
 
-    assert_eq!(reader.files()[0].name, "textures\\foo.dds");
+    assert_eq!(reader.files()[0].name, b"textures\\foo.dds".to_vec());
     for name in ["textures\\foo.dds", "TEXTURES/FOO.DDS", "Textures\\Foo.Dds"] {
         assert!(reader.exists(name), "{name}");
         assert_eq!(reader.get_file_data(name)?, vec![1, 2, 3]);
     }
+
+    Ok(())
+}
+
+#[test]
+fn round_trips_non_utf8_names() -> Result<(), BsaError> {
+    // A CP1252 name ("café") is not valid UTF-8 but must round-trip exactly.
+    let raw = b"textures\\caf\xe9.dds".to_vec();
+    let mut writer = BsaWriter::new(Vec::new());
+    writer.add_file_data(&raw, vec![1, 2, 3])?;
+    let bytes = writer.finish()?;
+
+    let mut reader = BsaReader::read_header(Cursor::new(bytes))?;
+    assert_eq!(reader.files()[0].name, raw);
+    assert_eq!(reader.files()[0].name_str(), None);
+    assert_eq!(reader.files()[0].name_lossy(), "textures\\caf\u{fffd}.dds");
+    assert!(reader.exists_bytes(b"TEXTURES/CAF\xe9.DDS"));
+    assert_eq!(
+        reader.get_file_data_bytes(b"textures/caf\xe9.dds")?,
+        vec![1, 2, 3]
+    );
 
     Ok(())
 }
@@ -96,7 +117,7 @@ fn honors_name_offset_table() -> Result<(), BsaError> {
     bytes.extend_from_slice(data);
 
     let mut reader = BsaReader::read_header(Cursor::new(bytes))?;
-    assert_eq!(reader.files()[0].name, "target.txt");
+    assert_eq!(reader.files()[0].name, b"target.txt".to_vec());
     assert_eq!(reader.files()[0].offset, data_start as u32);
     assert_eq!(reader.get_file_data("target.txt")?, data);
 
@@ -130,8 +151,8 @@ fn round_trip_file_from_disk() -> Result<(), BsaError> {
 
     let mut reader = BsaReader::read_header(Cursor::new(bytes))?;
     let name = reader.files()[0].name.clone();
-    assert!(name.ends_with("sample.txt"));
-    assert_eq!(reader.get_file_data(&name)?, b"from disk");
+    assert!(name.ends_with(b"sample.txt"));
+    assert_eq!(reader.get_file_data_bytes(&name)?, b"from disk");
 
     std::fs::remove_dir_all(&dir).unwrap();
     Ok(())

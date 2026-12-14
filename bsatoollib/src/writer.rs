@@ -21,7 +21,7 @@ enum Source {
 #[derive(Debug)]
 struct Entry {
     /// Normalized name stored in the archive
-    name: String,
+    name: Vec<u8>,
     /// BSA hash of `name`
     hash: u64,
     /// Size of the file data in bytes
@@ -38,12 +38,13 @@ struct Entry {
 ///
 /// The directory written by [`BsaWriter::finish`] is sorted by file hash,
 /// as required by the format, and file names are ASCII-lowercased with `/`
-/// replaced by `\`.
+/// replaced by `\`. Names are byte strings, so non-UTF-8 names round-trip
+/// unchanged.
 #[derive(Debug)]
 pub struct BsaWriter<W: Write> {
     writer: W,
     entries: Vec<Entry>,
-    names: HashSet<String>,
+    names: HashSet<Vec<u8>>,
 }
 
 impl<W: Write> BsaWriter<W> {
@@ -74,7 +75,7 @@ impl<W: Write> BsaWriter<W> {
     /// in the archive is the given path, lowercased with `/` replaced by `\`.
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> BsaResult<usize> {
         let path = path.as_ref();
-        let name = path.to_string_lossy();
+        let name = path_name_bytes(path);
         self.add_file_as(name, path)
     }
 
@@ -84,26 +85,28 @@ impl<W: Write> BsaWriter<W> {
     /// name is normalized the same way as for [`BsaWriter::add_file`].
     pub fn add_file_as(
         &mut self,
-        name: impl Into<String>,
+        name: impl AsRef<[u8]>,
         path: impl AsRef<Path>,
     ) -> BsaResult<usize> {
         let path = path.as_ref();
         let size = fs::metadata(path)?.len();
-        self.push(name.into(), size, Source::Path(path.to_path_buf()))
+        self.push(name.as_ref(), size, Source::Path(path.to_path_buf()))
     }
 
     /// Queue a file from memory
     ///
     /// The name is normalized the same way as for [`BsaWriter::add_file`].
-    pub fn add_file_data(&mut self, name: impl Into<String>, data: Vec<u8>) -> BsaResult<usize> {
+    pub fn add_file_data(&mut self, name: impl AsRef<[u8]>, data: Vec<u8>) -> BsaResult<usize> {
         let size = data.len() as u64;
-        self.push(name.into(), size, Source::Data(data))
+        self.push(name.as_ref(), size, Source::Data(data))
     }
 
-    fn push(&mut self, name: String, size: u64, source: Source) -> BsaResult<usize> {
-        let name = normalize_name(&name);
+    fn push(&mut self, name: &[u8], size: u64, source: Source) -> BsaResult<usize> {
+        let name = normalize_name(name);
         if !self.names.insert(name.clone()) {
-            return Err(BsaError::DuplicateFile(name));
+            return Err(BsaError::DuplicateFile(
+                String::from_utf8_lossy(&name).into_owned(),
+            ));
         }
 
         let size = u32::try_from(size).map_err(|_| BsaError::FileTooLarge(size))?;
@@ -177,7 +180,7 @@ impl<W: Write> BsaWriter<W> {
 
         // String table
         for &i in &order {
-            writer.write_all(entries[i].name.as_bytes())?;
+            writer.write_all(&entries[i].name)?;
             writer.write_all(&[0])?;
         }
 
@@ -206,6 +209,19 @@ impl<W: Write> BsaWriter<W> {
 
         writer.flush()?;
         Ok(writer)
+    }
+}
+
+/// Raw archive-name bytes for a local path
+fn path_name_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
     }
 }
 
@@ -238,8 +254,12 @@ mod tests {
         }));
 
         let reader = BsaReader::read_header(Cursor::new(bytes)).unwrap();
-        let mut names: Vec<&str> = reader.files().iter().map(|f| f.name.as_str()).collect();
+        let mut names: Vec<&[u8]> = reader
+            .files()
+            .iter()
+            .map(|file| file.name.as_slice())
+            .collect();
         names.sort_unstable();
-        assert_eq!(names, ["aaa.txt", "mmm.txt", "zzz.txt"]);
+        assert_eq!(names, [b"aaa.txt".as_slice(), b"mmm.txt", b"zzz.txt"]);
     }
 }

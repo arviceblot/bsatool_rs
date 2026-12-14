@@ -14,7 +14,7 @@
 //!
 //! // print all file names in the BSA
 //! for file in archive.files() {
-//!     println!("{}", file.name);
+//!     println!("{}", file.name_lossy());
 //! }
 //! ```
 //!
