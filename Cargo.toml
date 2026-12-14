@@ -1,21 +1,52 @@
 [package]
 name = "bsatool_rs"
-version = "0.3.1"
-authors = ["arviceblot <github@relay.arviceblot.com>"]
-license = "GPL-3.0"
-description = "A tool for working with BSA files"
-edition = "2021"
+version = "0.4.2"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "A command line tool for working with Morrowind BSA archives"
+repository.workspace = true
 readme = "README.md"
-homepage = "https://github.com/arviceblot/bsatool_rs"
-repository = "https://github.com/arviceblot/bsatool_rs"
-keywords = ["cli", "archive", "morrowind"]
+keywords = ["cli", "archive", "morrowind", "bsa"]
 categories = ["command-line-utilities"]
 
 [workspace]
+members = ["bsatoollib"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+authors = ["arviceblot <github@relay.arviceblot.com>"]
+license = "GPL-3.0-only"
+repository = "https://github.com/arviceblot/bsatool_rs"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+bsatoollib = { path = "bsatoollib", version = "0.4.0" }
+clap = { version = "4.6.10", features = ["derive"] }
+indicatif = "0.18.6"
+tabled = "0.22.0"
+thiserror = "2.0.21"
 
 [dependencies]
-clap = { version = "4.3.8", features = ["derive"] }
-indicatif = "0.18.0"
-bsatoollib = { path = "bsatoollib", version = "0.2.1" }
-anyhow = "1.0.71"
-tabled = "0.14.0"
+anyhow.workspace = true
+bsatoollib.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+tabled.workspace = true
+
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

@@ -1,14 +1,20 @@
 [package]
 name = "bsatoollib"
-version = "0.2.1"
-edition = "2021"
-authors = ["arviceblot <github@relay.arviceblot.com>"]
-license = "GPL-3.0"
-description = "A library for working with BSA files"
-homepage = "https://github.com/arviceblot/bsatool_rs"
-repository = "https://github.com/arviceblot/bsatool_rs"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+version = "0.4.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "A library for reading and writing Morrowind BSA archives"
+repository.workspace = true
+keywords = ["bsa", "morrowind", "archive", "bethesda"]
+categories = ["parser-implementations", "filesystem"]
 
 [dependencies]
-thiserror = "2.0.12"
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
