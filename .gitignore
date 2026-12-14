@@ -54,4 +54,8 @@ Temporary Items
 *.kf
 *.[vp]so
 
+# local test resources
+resources/
+resources_bak/
+
 target/

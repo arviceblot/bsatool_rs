@@ -1,6 +1,6 @@
 use std::fs;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -49,15 +49,20 @@ enum Commands {
     /// Create a new BSA file with given files for archiving
     Create {
         /// Files to add to BSA
-        #[arg(short, long)]
+        #[arg(last = true)]
         files: Vec<String>,
     },
 }
 
-fn list(bsa: bsa::BSAFile, long_format: bool) {
-    let files = bsa.get_list();
+fn open_bsa(filename: &str) -> Result<bsa::BsaReader<BufReader<File>>> {
+    let file = File::open(filename)?;
+    Ok(bsa::BsaReader::read_header(BufReader::new(file))?)
+}
 
-    if long_format {
+fn list(bsa: &bsa::BsaReader<BufReader<File>>, long_format: bool) {
+    let files = bsa.files();
+
+    if !long_format {
         for file in files {
             println!("{}", file.name)
         }
@@ -80,9 +85,9 @@ fn list(bsa: bsa::BSAFile, long_format: bool) {
 }
 
 fn extract(
-    bsa: bsa::BSAFile,
+    bsa: &mut bsa::BsaReader<BufReader<File>>,
     full_path: bool,
-    out_dir: &String,
+    out_dir: &str,
     extract_files: &[String],
 ) -> Result<()> {
     for extract_file in extract_files.iter() {
@@ -95,7 +100,7 @@ fn extract(
         }
 
         let rel_path = Path::new(&extract_path);
-        let mut target = PathBuf::from(&out_dir);
+        let mut target = PathBuf::from(out_dir);
         if full_path {
             target.push(rel_path);
         } else {
@@ -103,17 +108,12 @@ fn extract(
         }
 
         // Create the directory hierarchy
-        fs::create_dir_all(target.parent().unwrap())?;
-
-        if !target.parent().unwrap().is_dir() {
-            panic!(
-                "ERROR: {} is not a directory.",
-                target.parent().unwrap().to_str().unwrap()
-            );
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
         }
 
         // Get a buffer for the file to extract
-        let data = bsa.get_file(&archive_path)?;
+        let data = bsa.get_file_data(&archive_path)?;
 
         // Write the file to disk
         println!(
@@ -121,7 +121,7 @@ fn extract(
             extract_file,
             target.to_str().unwrap()
         );
-        let f = File::create(target).expect("Unable to create file");
+        let f = File::create(target)?;
         let mut f = BufWriter::new(f);
         f.write_all(&data)?;
         f.flush()?;
@@ -129,33 +129,26 @@ fn extract(
     Ok(())
 }
 
-fn extract_all(bsa: bsa::BSAFile, out_dir: &String) -> Result<()> {
-    // Get the list of files present in the archive
-    let list = bsa.get_list();
-    let pb = ProgressBar::new(list.len() as u64);
+fn extract_all(bsa: &mut bsa::BsaReader<BufReader<File>>, out_dir: &str) -> Result<()> {
+    let pb = ProgressBar::new(bsa.len() as u64);
 
-    for file in list {
+    // Index-based access is needed because reading file data borrows the
+    // reader mutably.
+    for i in 0..bsa.len() {
+        let name = bsa[i].name.clone();
+        let data = bsa.get_file_data_by_index(i)?;
         pb.inc(1);
-        let extract_path = file.name.replace('\\', "/");
 
-        // Get the target path (the path the file will be extracted to)
-        let target = Path::new(&out_dir).join(extract_path);
+        let extract_path = name.replace('\\', "/");
+        let target = Path::new(out_dir).join(extract_path);
 
         // Create the directory hierarchy
-        fs::create_dir_all(target.parent().unwrap())?;
-
-        if !target.parent().unwrap().is_dir() {
-            panic!(
-                "ERROR: {} is not a directory.",
-                target.parent().unwrap().to_str().unwrap()
-            );
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
         }
 
-        // Get a buffer for the file to extract
-        let data = bsa.get_file(&file.name)?;
-
         // Write the file to disk
-        let f = File::create(target).expect("Unable to create file");
+        let f = File::create(target)?;
         let mut f = BufWriter::new(f);
         f.write_all(&data)?;
         f.flush()?;
@@ -164,31 +157,38 @@ fn extract_all(bsa: bsa::BSAFile, out_dir: &String) -> Result<()> {
     Ok(())
 }
 
-fn main() {
-    let args = Cli::parse();
+fn create(filename: &str, files: &[String]) -> Result<()> {
+    let output = BufWriter::new(File::create(filename)?);
+    let mut writer = bsa::BsaWriter::new(output);
+    for file in files {
+        writer.add_file(file)?;
+    }
+    writer.finish()?;
+    Ok(())
+}
 
-    // Open file
-    let mut bsa: bsa::BSAFile = bsa::BSAFile::default();
+fn main() -> Result<()> {
+    let args = Cli::parse();
     let filename = args.file;
+
     match &args.command {
         Commands::List { long } => {
-            bsa.open(&filename).unwrap();
-            list(bsa, *long);
+            list(&open_bsa(&filename)?, *long);
         }
         Commands::Extract {
             full_path,
             output,
             extract_files,
         } => {
-            bsa.open(&filename).unwrap();
-            extract(bsa, *full_path, output, extract_files).unwrap();
+            extract(&mut open_bsa(&filename)?, *full_path, output, extract_files)?;
         }
         Commands::ExtractAll { output } => {
-            bsa.open(&filename).unwrap();
-            extract_all(bsa, output).unwrap();
+            extract_all(&mut open_bsa(&filename)?, output)?;
         }
         Commands::Create { files } => {
-            bsa.create(&filename, files).unwrap();
+            create(&filename, files)?;
         }
     }
+
+    Ok(())
 }
