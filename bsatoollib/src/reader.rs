@@ -1,5 +1,5 @@
 //! BSA file reader
-use crate::error::*;
+use crate::error::{BsaError, BsaResult};
 use crate::file_data::BsaFileData;
 use crate::MAGIC_HEADER;
 use std::{
@@ -9,12 +9,15 @@ use std::{
     slice::SliceIndex,
 };
 
-/// BSA Reader
+/// BSA reader
+///
+/// Owns a reader over a BSA file and provides access to the files it
+/// contains. The header is read and validated by [`BsaReader::read_header`].
 #[derive(Debug)]
 pub struct BsaReader<R> {
     reader: R,
     /// File index lookup table by BSA file name
-    lookup: HashMap<String, u32>,
+    lookup: HashMap<String, usize>,
     /// File data stored in original order
     files: Vec<BsaFileData>,
 }
@@ -32,9 +35,9 @@ impl<R> BsaReader<R> {
         self.files.is_empty()
     }
 
-    /// Get file data, mainly from header
+    /// File metadata in original archive order
     #[inline(always)]
-    pub fn files(&self) -> &Vec<BsaFileData> {
+    pub fn files(&self) -> &[BsaFileData] {
         &self.files
     }
 
@@ -44,23 +47,18 @@ impl<R> BsaReader<R> {
         self.lookup.contains_key(file)
     }
 
-    /// Get BsaFileData item by index
+    /// Get file metadata by index
     #[inline(always)]
     pub fn get(&self, index: usize) -> Option<&BsaFileData> {
         self.files.get(index)
     }
 
-    /// Get file name by index
-    pub fn get_file_name(&self, index: usize) -> &str {
-        self.files.get(index).unwrap().name.as_str()
-    }
-
-    // Get the index of a given file name, or None if not found
-    fn get_index(&self, file: &str) -> BsaResult<u32> {
-        match self.lookup.get(file) {
-            Some(&index) => Ok(index),
-            None => Err(BsaError::FileNotFound(file.to_string())),
-        }
+    /// Get the index of a given file name
+    pub fn get_index(&self, file: &str) -> BsaResult<usize> {
+        self.lookup
+            .get(file)
+            .copied()
+            .ok_or_else(|| BsaError::FileNotFound(file.to_string()))
     }
 }
 
@@ -76,7 +74,7 @@ where
 }
 
 impl<R: Read + Seek> BsaReader<R> {
-    /// Init BsaReader by heading the file header
+    /// Read and validate the BSA header
     pub fn read_header(mut reader: R) -> BsaResult<Self> {
         // Total archive size
         let fsize = reader.seek(SeekFrom::End(0))?;
@@ -93,7 +91,7 @@ impl<R: Read + Seek> BsaReader<R> {
             let mut buff = [0u8; 4];
             reader.read_exact(&mut buff)?;
 
-            if buff[..4] != *MAGIC_HEADER {
+            if buff[..] != *MAGIC_HEADER {
                 return Err(BsaError::BadHeader);
             }
 
@@ -116,21 +114,24 @@ impl<R: Read + Seek> BsaReader<R> {
             return Err(BsaError::DirSize);
         }
 
-        // Read the offset info into a temporary buffer
-        let mut offsets: Vec<u32> = Vec::with_capacity(filenum as usize);
-        let mut offsets_buffer = vec![0; 12 * filenum as usize];
-        reader.read_exact(&mut offsets_buffer)?;
-        let mut buff: [u8; 4];
-        for b in (0..12 * filenum as usize).step_by(4) {
-            buff = offsets_buffer[b..b + 4].try_into().unwrap();
-            offsets.push(u32::from_le_bytes(buff));
+        // The size/offset table has 12 bytes per file, so the string table
+        // cannot be smaller than that.
+        if (dirsize as usize) < 12 * filenum as usize {
+            return Err(BsaError::DirSize);
         }
 
+        // Read the size/offset records (8 bytes per file) followed by the
+        // filename offset table (4 bytes per file).
+        let mut records = vec![0u8; 8 * filenum as usize];
+        reader.read_exact(&mut records)?;
+        let mut name_offsets = vec![0u8; 4 * filenum as usize];
+        reader.read_exact(&mut name_offsets)?;
+
         // Read the string table
-        let mut buff: Vec<u8> = vec![0; dirsize as usize - 12 * filenum as usize]; //dirsize as usize - 12 * filenum as usize];
-        reader.read_exact(&mut buff)?;
-        let string_buf = String::from_utf8(buff).unwrap();
-        let string_vec = string_buf.split('\0').collect::<Vec<&str>>();
+        let mut string_table = vec![0u8; dirsize as usize - 12 * filenum as usize];
+        reader.read_exact(&mut string_table)?;
+        let string_table = String::from_utf8(string_table)?;
+        let names: Vec<&str> = string_table.split('\0').collect();
 
         // Check our position
         if reader.stream_position()? != 12 + dirsize as u64 {
@@ -142,22 +143,33 @@ impl<R: Read + Seek> BsaReader<R> {
 
         // Calculate the offset of the data buffer. All file offsets are
         // relative to this. 12 header bytes + directory + hash table (skipped)
-        let file_data_offset = 12 + dirsize + 8 * filenum;
+        let file_data_offset: u32 = (12 + dirsize as u64 + 8 * filenum as u64)
+            .try_into()
+            .map_err(|_| BsaError::DirSize)?;
 
-        // Set up the the FileStruct table
-        let mut lookup: HashMap<String, u32> = HashMap::new();
-        let mut files = vec![];
-        for i in 0..filenum {
+        // Set up the file table
+        let mut lookup: HashMap<String, usize> = HashMap::with_capacity(filenum as usize);
+        let mut files: Vec<BsaFileData> = Vec::with_capacity(filenum as usize);
+        for (i, record) in records.as_chunks::<8>().0.iter().enumerate() {
+            let file_size = u32::from_le_bytes(record[0..4].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(record[4..8].try_into().unwrap())
+                .checked_add(file_data_offset)
+                .ok_or(BsaError::OffsetOutside)?;
+            let name = names
+                .get(i)
+                .ok_or(BsaError::MalformedDirectory)?
+                .to_string();
+
             let fs = BsaFileData {
-                file_size: offsets[i as usize * 2] as usize,
-                offset: offsets[i as usize * 2 + 1] + file_data_offset,
-                name: string_vec[i as usize].to_string(),
+                file_size,
+                offset,
+                name,
             };
 
             if fs.offset as u64 + fs.file_size as u64 > fsize {
                 return Err(BsaError::OffsetOutside);
             }
-            lookup.insert(fs.name.to_string(), i);
+            lookup.insert(fs.name.clone(), i);
             files.push(fs);
         }
 
@@ -171,21 +183,22 @@ impl<R: Read + Seek> BsaReader<R> {
     /// Get the file bytes for a given file name within the BSA
     pub fn get_file_data(&mut self, file: &str) -> BsaResult<Vec<u8>> {
         let i = self.get_index(file)?;
-        let fs = self.files.get(i as usize).unwrap();
-
-        self.reader.seek(SeekFrom::Start(fs.offset as u64))?;
-        let mut buf = vec![0u8; fs.file_size];
-        self.reader.read_exact(&mut buf)?;
-        Ok(buf)
+        self.get_file_data_by_index(i)
     }
 
-    /// Get BsaFileData and file data bytes by index
-    pub fn get_file_with_data(&mut self, index: usize) -> BsaResult<(&BsaFileData, Vec<u8>)> {
-        let fs = self.files.get(index).unwrap();
+    /// Get the file bytes for the file at the given index
+    pub fn get_file_data_by_index(&mut self, index: usize) -> BsaResult<Vec<u8>> {
+        let (offset, size) = {
+            let fs = self
+                .files
+                .get(index)
+                .ok_or(BsaError::IndexOutOfBounds(index))?;
+            (fs.offset, fs.file_size)
+        };
 
-        self.reader.seek(SeekFrom::Start(fs.offset as u64))?;
-        let mut buf = vec![0u8; fs.file_size];
+        self.reader.seek(SeekFrom::Start(offset as u64))?;
+        let mut buf = vec![0u8; size];
         self.reader.read_exact(&mut buf)?;
-        Ok((fs, buf))
+        Ok(buf)
     }
 }
